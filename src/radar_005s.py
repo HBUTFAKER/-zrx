@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -39,7 +40,12 @@ OUT_NAME = "out/005s_validation.json"
 #: 逐月名单代码明细（005S-R2，供审计逐月复核）
 LISTS_NAME = "005s_monthly_lists.parquet"
 #: 基准：沪深300全收益（与 004C 同一份，禁双基准）。
-BENCH_PATH = "data/raw/index/hs300_total_return_2026-11-09.parquet"
+#: 005S-R1：不再硬编码抓取日 —— 按文件名里的日期取 `data/raw/index` 下最新的一个，
+#: 补抓新文件后链路自动生效（原来写死 2026-11-09，抓了新文件也不会读）。
+BENCH_DIR = "data/raw/index"
+BENCH_GLOB = "hs300_total_return_*.parquet"
+#: 文件名必须严格是 hs300_total_return_YYYY-MM-DD.parquet，否则不参与"取最新"
+_BENCH_NAME_RE = re.compile(r"hs300_total_return_(\d{4}-\d{2}-\d{2})\.parquet")
 #: 灯的固定参数（验收规格 §二，不许在运行时改）
 DD_WINDOW = 20
 DD_THRESHOLD = 0.10
@@ -63,9 +69,44 @@ PRODUCT_NOTE = (
 
 
 # ---------------------------------------------------------------- 灯（S1）
-def load_benchmark() -> pd.Series:
-    """沪深300全收益收盘序列（date 字符串索引，升序）。"""
-    df = pd.read_parquet(ROOT / BENCH_PATH)
+def resolve_bench_path(raw_dir: Path | str | None = None) -> Path:
+    """基准文件路径：`data/raw/index` 下按文件名日期取最新的一个。
+
+    只认 `hs300_total_return_YYYY-MM-DD.parquet` 这种名字（备份/副本不参与"取最新"）。
+    一个匹配文件都没有就抛 FileNotFoundError 并写清目录与期望文件名格式 ——
+    静默回退到旧文件等于悄悄用过期基准，不如直接停手。
+    """
+    d = Path(raw_dir) if raw_dir is not None else ROOT / BENCH_DIR
+    hits: list[tuple[str, Path]] = []
+    for p in sorted(d.glob(BENCH_GLOB)):
+        m = _BENCH_NAME_RE.fullmatch(p.name)
+        if not m:
+            continue
+        try:
+            datetime.strptime(m.group(1), "%Y-%m-%d")
+        except ValueError:
+            continue        # 名字像日期但不是合法日期（如 2026-13-45），不参与取最新
+        hits.append((m.group(1), p))
+    if not hits:
+        raise FileNotFoundError(
+            f"基准目录 {d} 下没有 {BENCH_GLOB}（期望文件名形如 "
+            f"hs300_total_return_2026-11-09.parquet），无法确定基准文件")
+    return max(hits, key=lambda t: t[0])[1]
+
+
+def _bench_label(path: Path) -> str:
+    """产物里的 benchmark_path：相对仓库根的路径（落不进仓库根就写绝对路径）。"""
+    p = Path(path)
+    try:
+        return p.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(p)
+
+
+def load_benchmark(path: Path | str | None = None) -> pd.Series:
+    """沪深300全收益收盘序列（date 字符串索引，升序）。不传 path 就取最新基准文件。"""
+    p = Path(path) if path is not None else resolve_bench_path()
+    df = pd.read_parquet(p)
     s = df.set_index("date")["close"].astype("float64").sort_index()
     s.index = s.index.astype(str)
     return s
@@ -316,7 +357,8 @@ def validate(fd, cfg: dict, *, verbose: bool = False) -> dict:
     for name in ("lowvol_20", "lowvol_60", "turn_stab_60", "reversal_60"):
         mats[name] = FACTOR_DEFS[name](fd)
     amount = trade_amount(fd)
-    bench = load_benchmark()
+    bench_file = resolve_bench_path()
+    bench = load_benchmark(bench_file)
     light = state_light(bench)
     dates = [str(d) for d in fd.dates]
     flags = month_flags(dates, light)
@@ -377,7 +419,7 @@ def validate(fd, cfg: dict, *, verbose: bool = False) -> dict:
         "generated_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "schema_version": SCHEMA_VERSION, **_git_meta(),
         "mode": "radar_005s",
-        "benchmark": "H00300", "benchmark_path": BENCH_PATH,
+        "benchmark": "H00300", "benchmark_path": _bench_label(bench_file),
         "years": years,
         "rules": {
             "light": f"H00300 收盘相对过去 {DD_WINDOW} 日最高收盘回撤 ≤ "

@@ -21,8 +21,9 @@ sys.path.insert(0, str(ROOT))
 
 import src.config as C  # noqa: E402
 from src.radar_005s import (AVOID_SPEC, WATCH_FACTORS, export_monthly_lists,  # noqa: E402
-                            latest_block, light_snapshot, month_flags, names_for,
-                            rolling_drawdown, score_lists, state_light, summarize)
+                            latest_block, light_snapshot, load_benchmark, month_flags,
+                            names_for, resolve_bench_path, rolling_drawdown, score_lists,
+                            state_light, summarize)
 
 
 # ---------------------------------------------------------------- 1. 无未来函数
@@ -284,3 +285,61 @@ def test_latest_block_assembles_light_and_names():
     assert blk["watch"] == latest["watch_codes"] and blk["avoid"] == ["sh.600001"]
     assert blk["watch_names"] == {"sh.600000": "浦发银行", "sz.000001": "平安银行"}
     assert blk["watch_names_missing"] == ["sh.600999"]
+
+
+# ---------------------------------------------------------------- 7. 基准文件解析（005S-R1）
+
+def _write_bench(path: Path, closes: list[float]) -> Path:
+    """写一个最小基准 parquet（date/close 两列，loader 契约）。"""
+    n = len(closes)
+    pd.DataFrame({"date": [f"2026-01-{1 + i:02d}" for i in range(n)],
+                  "close": closes}).to_parquet(path, index=False)
+    return path
+
+
+def test_resolve_bench_path_picks_latest_by_filename_date(tmp_path):
+    """多文件时按文件名里的日期取最新，不看修改时间、不看字典序巧合。"""
+    _write_bench(tmp_path / "hs300_total_return_2026-11-09.parquet", [1.0, 2.0])
+    newest = _write_bench(tmp_path / "hs300_total_return_2026-12-08.parquet", [3.0, 4.0])
+    _write_bench(tmp_path / "hs300_total_return_2026-01-05.parquet", [5.0, 6.0])
+    assert resolve_bench_path(tmp_path) == newest
+
+    # 旧文件改得更新（mtime 更晚）也不许被选中：口径是文件名日期
+    old = tmp_path / "hs300_total_return_2026-11-09.parquet"
+    old.touch()
+    assert resolve_bench_path(tmp_path) == newest
+
+
+def test_resolve_bench_path_ignores_non_conforming_names(tmp_path):
+    """备份/副本名字不合规就不参与"取最新"，只剩合规文件时取它。"""
+    _write_bench(tmp_path / "hs300_total_return_backup.parquet", [1.0])
+    _write_bench(tmp_path / "hs300_total_return_2026-13-45.parquet", [1.0])   # 日期不合法
+    good = _write_bench(tmp_path / "hs300_total_return_2026-11-09.parquet", [2.0])
+    assert resolve_bench_path(tmp_path) == good
+
+
+def test_resolve_bench_path_raises_when_no_match(tmp_path):
+    """目录空 / 只有不合规文件 → 报错且信息写清目录与期望格式，禁止静默回退。"""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(FileNotFoundError) as e:
+        resolve_bench_path(empty)
+    msg = str(e.value)
+    assert str(empty) in msg and "hs300_total_return_*.parquet" in msg
+
+    junk = tmp_path / "junk"
+    junk.mkdir()
+    _write_bench(junk / "hs300_price_index_2026-11-09.parquet", [1.0])
+    with pytest.raises(FileNotFoundError):
+        resolve_bench_path(junk)
+
+
+def test_load_benchmark_reads_resolved_file(tmp_path):
+    """load_benchmark 不传参就读解析出的最新文件；传参则读指定文件。"""
+    _write_bench(tmp_path / "hs300_total_return_2026-11-09.parquet", [100.0, 101.0])
+    newest = _write_bench(tmp_path / "hs300_total_return_2026-12-08.parquet",
+                          [200.0, 202.0])
+    s = load_benchmark(newest)
+    assert list(s.index) == ["2026-01-01", "2026-01-02"]
+    assert s.iloc[-1] == 202.0
+    assert newest.exists()
